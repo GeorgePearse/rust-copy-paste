@@ -1,8 +1,10 @@
 /// Object handling for copy-paste augmentation
 /// Includes extraction and selection logic
 use ndarray::{Array3, ArrayView3};
+use rand::seq::SliceRandom;
 use rand::Rng;
-use std::collections::HashMap;
+use rayon::prelude::*;
+use std::collections::{HashMap, VecDeque};
 
 /// Represents an extracted object from a mask
 #[derive(Clone, Debug)]
@@ -22,6 +24,80 @@ pub struct ExtractedObject {
 pub struct ObjectCandidate {
     pub bbox: (u32, u32, u32, u32),
     pub class_id: u32,
+    /// Seed point (x, y) that belongs to this object
+    pub seed: (u32, u32),
+}
+
+/// Rolling selection state for one class.
+#[derive(Clone, Debug, Default)]
+pub struct ClassRotationState {
+    order: Vec<usize>,
+    cursor: usize,
+    warm_queue: VecDeque<usize>,
+}
+
+fn sample_target_count(value: f32, rng: &mut rand::rngs::ThreadRng) -> usize {
+    if value >= 1.0 {
+        value.round() as usize
+    } else if value > 0.0 && value < 1.0 {
+        if rng.gen::<f32>() < value {
+            1
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+}
+
+fn ensure_rotation_order(
+    state: &mut ClassRotationState,
+    object_count: usize,
+    rng: &mut rand::rngs::ThreadRng,
+) {
+    if state.order.len() != object_count {
+        state.order = (0..object_count).collect();
+        state.order.shuffle(rng);
+        state.cursor = 0;
+        state.warm_queue.clear();
+    } else if state.order.is_empty() && object_count > 0 {
+        state.order = (0..object_count).collect();
+        state.order.shuffle(rng);
+        state.cursor = 0;
+    }
+}
+
+fn next_rotating_index(
+    state: &mut ClassRotationState,
+    object_count: usize,
+    warm_cache_per_class: usize,
+    rng: &mut rand::rngs::ThreadRng,
+) -> Option<usize> {
+    if object_count == 0 {
+        return None;
+    }
+
+    ensure_rotation_order(state, object_count, rng);
+
+    if warm_cache_per_class > 0 {
+        while state.warm_queue.len() < warm_cache_per_class {
+            if state.cursor >= state.order.len() {
+                state.order.shuffle(rng);
+                state.cursor = 0;
+            }
+            state.warm_queue.push_back(state.order[state.cursor]);
+            state.cursor += 1;
+        }
+        state.warm_queue.pop_front()
+    } else {
+        if state.cursor >= state.order.len() {
+            state.order.shuffle(rng);
+            state.cursor = 0;
+        }
+        let idx = state.order[state.cursor];
+        state.cursor += 1;
+        Some(idx)
+    }
 }
 
 /// Scan the mask to find all object candidates without extracting pixels.
@@ -54,6 +130,7 @@ pub fn find_object_candidates(mask: ArrayView3<'_, u8>) -> Vec<ObjectCandidate> 
                     candidates.push(ObjectCandidate {
                         bbox: (x_min as u32, y_min as u32, x_max as u32, y_max as u32),
                         class_id,
+                        seed: (x as u32, y as u32),
                     });
                 }
             }
@@ -70,7 +147,7 @@ pub fn extract_candidate_patches(
     candidates: &[ObjectCandidate],
 ) -> Vec<ExtractedObject> {
     candidates
-        .iter()
+        .par_iter()
         .filter_map(|cand| {
             extract_object_patch(
                 &image,
@@ -79,6 +156,7 @@ pub fn extract_candidate_patches(
                 cand.bbox.1,
                 cand.bbox.2,
                 cand.bbox.3,
+                cand.seed,
             )
         })
         .collect()
@@ -88,12 +166,7 @@ pub fn extract_candidate_patches(
 pub fn select_candidates_by_class(
     candidates: &[ObjectCandidate],
     object_counts: &HashMap<u32, f32>,
-    max_paste_objects: u32,
 ) -> Vec<ObjectCandidate> {
-    if max_paste_objects == 0 {
-        return Vec::new();
-    }
-
     // Group by class
     let mut by_class: HashMap<u32, Vec<ObjectCandidate>> = HashMap::new();
     for cand in candidates {
@@ -105,39 +178,12 @@ pub fn select_candidates_by_class(
 
     let mut selected = Vec::new();
     let mut rng = rand::thread_rng();
-    let mut total_selected = 0usize;
-    let global_cap = max_paste_objects as usize;
 
     if object_counts.is_empty() {
-        for (_class_id, items) in by_class.iter() {
-            if total_selected >= global_cap {
-                break;
-            }
-            let remaining_global = global_cap - total_selected;
-            let count_to_select = items.len().min(remaining_global);
-            if count_to_select == 0 {
-                continue;
-            }
-
-            let mut indices: Vec<usize> = (0..items.len()).collect();
-            let safe_count = count_to_select.min(items.len());
-            for i in 0..safe_count {
-                let remaining = indices.len() - i;
-                if remaining == 0 {
-                    break;
-                }
-                let j = i + rng.gen_range(0..remaining);
-                indices.swap(i, j);
-                selected.push(items[indices[i]].clone());
-            }
-            total_selected += safe_count;
-        }
+        // If no counts provided, paste nothing
+        return Vec::new();
     } else {
         for (class_id, value) in object_counts.iter() {
-            if total_selected >= global_cap {
-                break;
-            }
-
             if let Some(items) = by_class.get(class_id) {
                 let actual_count = if *value >= 1.0 {
                     (*value).round() as usize
@@ -155,9 +201,7 @@ pub fn select_candidates_by_class(
                     continue;
                 }
 
-                let remaining_global = global_cap - total_selected;
-                let per_class_cap = actual_count.min(items.len());
-                let count_to_select = per_class_cap.min(remaining_global);
+                let count_to_select = actual_count.min(items.len());
 
                 if count_to_select == 0 {
                     continue;
@@ -174,7 +218,61 @@ pub fn select_candidates_by_class(
                     indices.swap(i, j);
                     selected.push(items[indices[i]].clone());
                 }
-                total_selected += safe_count;
+            }
+        }
+    }
+
+    selected
+}
+
+/// Select objects from a pre-loaded object bank while rotating through each class.
+///
+/// `warm_cache_per_class` controls how many upcoming object indices are pre-selected
+/// per class so selection work happens ahead of use.
+pub fn select_objects_from_bank_rotating(
+    bank: &HashMap<u32, Vec<ExtractedObject>>,
+    object_counts: &HashMap<u32, f32>,
+    rotation_state: &mut HashMap<u32, ClassRotationState>,
+    warm_cache_per_class: usize,
+) -> Vec<ExtractedObject> {
+    let mut selected = Vec::new();
+    let mut rng = rand::thread_rng();
+
+    if object_counts.is_empty() {
+        // If no counts provided, paste nothing
+        return Vec::new();
+    } else {
+        // Specific counts per class
+        for (class_id, value) in object_counts.iter() {
+            if let Some(objects) = bank.get(class_id) {
+                if objects.is_empty() {
+                    continue;
+                }
+
+                // Determine count: exact count (>=1.0) or probability (0.0-1.0)
+                let actual_count = sample_target_count(*value, &mut rng);
+
+                if actual_count == 0 {
+                    continue;
+                }
+
+                let count_to_select = actual_count.min(objects.len());
+
+                if count_to_select == 0 {
+                    continue;
+                }
+
+                let class_state = rotation_state.entry(*class_id).or_default();
+                for _ in 0..count_to_select {
+                    if let Some(idx) = next_rotating_index(
+                        class_state,
+                        objects.len(),
+                        warm_cache_per_class,
+                        &mut rng,
+                    ) {
+                        selected.push(objects[idx].clone());
+                    }
+                }
             }
         }
     }
@@ -265,6 +363,7 @@ fn extract_object_patch(
     y_min: u32,
     x_max: u32,
     y_max: u32,
+    seed: (u32, u32),
 ) -> Option<ExtractedObject> {
     let patch_height = (y_max - y_min) as usize;
     let patch_width = (x_max - x_min) as usize;
@@ -300,6 +399,58 @@ fn extract_object_patch(
                     let mask_channel = if c < mask_channels { c } else { 0 };
                     let mask_value = mask[[src_y, src_x, mask_channel]];
                     patch_mask[[y, x, c]] = if mask_value > 0 { 255 } else { 0 };
+                }
+            }
+        }
+    }
+
+    // Filter connected component to remove noise/other objects
+    // Use flood fill from the seed point relative to patch
+    let seed_patch_x = (seed.0 as usize).saturating_sub(x_min as usize);
+    let seed_patch_y = (seed.1 as usize).saturating_sub(y_min as usize);
+
+    if seed_patch_x < patch_width && seed_patch_y < patch_height {
+        let mut visited = vec![false; patch_width * patch_height];
+        let mut stack = vec![(seed_patch_x, seed_patch_y)];
+        let mut component_mask = vec![false; patch_width * patch_height];
+
+        // The seed MUST be part of the object
+        if patch_mask[[seed_patch_y, seed_patch_x, 0]] > 0 {
+            while let Some((px, py)) = stack.pop() {
+                let idx = py * patch_width + px;
+                if visited[idx] {
+                    continue;
+                }
+                visited[idx] = true;
+                component_mask[idx] = true;
+
+                // Check neighbors
+                let neighbors = [
+                    (px.wrapping_sub(1), py),
+                    (px + 1, py),
+                    (px, py.wrapping_sub(1)),
+                    (px, py + 1),
+                ];
+
+                for (nx, ny) in neighbors {
+                    if nx < patch_width && ny < patch_height {
+                        let n_idx = ny * patch_width + nx;
+                        if !visited[n_idx] && patch_mask[[ny, nx, 0]] > 0 {
+                            stack.push((nx, ny));
+                        }
+                    }
+                }
+            }
+
+            // Zero out pixels not in the connected component
+            for y in 0..patch_height {
+                for x in 0..patch_width {
+                    if !component_mask[y * patch_width + x] {
+                        for c in 0..channels {
+                            patch_mask[[y, x, c]] = 0;
+                            // Optionally zero out image too, but mask is sufficient for transparency
+                        }
+                    }
                 }
             }
         }
@@ -379,16 +530,59 @@ mod tests {
     #[test]
     fn test_select_candidates_by_class() {
         let candidates = vec![
-            ObjectCandidate { bbox: (0,0,1,1), class_id: 1 },
-            ObjectCandidate { bbox: (2,2,3,3), class_id: 1 },
-            ObjectCandidate { bbox: (4,4,5,5), class_id: 2 },
+            ObjectCandidate {
+                bbox: (0, 0, 1, 1),
+                class_id: 1,
+                seed: (0, 0),
+            },
+            ObjectCandidate {
+                bbox: (2, 2, 3, 3),
+                class_id: 1,
+                seed: (2, 2),
+            },
+            ObjectCandidate {
+                bbox: (4, 4, 5, 5),
+                class_id: 2,
+                seed: (4, 4),
+            },
         ];
-        
+
         let mut counts = HashMap::new();
         counts.insert(1, 2.0);
         counts.insert(2, 1.0);
 
-        let selected = select_candidates_by_class(&candidates, &counts, 10);
+        let selected = select_candidates_by_class(&candidates, &counts);
         assert_eq!(selected.len(), 3);
+    }
+
+    #[test]
+    fn test_select_objects_from_bank_rotates_through_all_objects() {
+        fn make_obj(idx: u32) -> ExtractedObject {
+            ExtractedObject {
+                image: Array3::zeros((1, 1, 3)),
+                mask: Array3::zeros((1, 1, 3)),
+                bbox: (idx, 0, idx + 1, 1),
+                class_id: 7,
+            }
+        }
+
+        let mut bank = HashMap::new();
+        bank.insert(
+            7u32,
+            vec![make_obj(0), make_obj(1), make_obj(2), make_obj(3)],
+        );
+
+        let mut counts = HashMap::new();
+        counts.insert(7u32, 1.0);
+
+        let mut state = HashMap::new();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..4 {
+            let selected = select_objects_from_bank_rotating(&bank, &counts, &mut state, 2);
+            assert_eq!(selected.len(), 1);
+            seen.insert(selected[0].bbox.0);
+        }
+
+        assert_eq!(seen.len(), 4);
     }
 }

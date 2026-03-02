@@ -3,7 +3,6 @@ use crate::blending::{blend_pixel, BlendMode};
 use crate::collision::{check_iou_collision, clip_bbox_to_image};
 use crate::objects::ExtractedObject;
 use ndarray::{s, Array3};
-use rand::Rng;
 
 /// Represents a placed object with its transformed location
 #[derive(Clone, Debug)]
@@ -45,166 +44,197 @@ pub fn place_objects(
     scale_range: (f32, f32),
     collision_threshold: f32,
 ) -> Vec<PlacedObject> {
-    let mut placed: Vec<PlacedObject> = Vec::new();
-    let mut rng = rand::thread_rng();
+    use rand::Rng;
+    use rayon::prelude::*;
 
-    for obj in selected_objects {
-        // Random center position within image bounds based on original patch size
-        let obj_width = (obj.bbox.2 - obj.bbox.0) as f32;
-        let obj_height = (obj.bbox.3 - obj.bbox.1) as f32;
+    // Phase 1: Transform all objects in parallel
+    // We compute potential placements for all selected objects
+    let candidates: Vec<Option<PlacedObject>> = selected_objects
+        .par_iter()
+        .map(|obj| {
+            let mut rng = rand::thread_rng();
 
-        let image_width_f = image_width as f32;
-        let image_height_f = image_height as f32;
+            // Random center position within image bounds based on original patch size
+            let obj_width = (obj.bbox.2 - obj.bbox.0) as f32;
+            let obj_height = (obj.bbox.3 - obj.bbox.1) as f32;
 
-        if image_width_f < obj_width || image_height_f < obj_height {
-            continue; // Object too large for image
-        }
+            let image_width_f = image_width as f32;
+            let image_height_f = image_height as f32;
 
-        let half_width = obj_width / 2.0;
-        let half_height = obj_height / 2.0;
+            if image_width_f < obj_width || image_height_f < obj_height {
+                return None; // Object too large for image
+            }
 
-        let center_x_min = half_width;
-        let center_x_max = image_width_f - half_width;
-        let center_y_min = half_height;
-        let center_y_max = image_height_f - half_height;
+            let half_width = obj_width / 2.0;
+            let half_height = obj_height / 2.0;
 
-        let center_x = if (center_x_max - center_x_min).abs() <= f32::EPSILON {
-            center_x_min
-        } else {
-            rng.gen_range(center_x_min..=center_x_max)
-        };
+            let center_x_min = half_width;
+            let center_x_max = image_width_f - half_width;
+            let center_y_min = half_height;
+            let center_y_max = image_height_f - half_height;
 
-        let center_y = if (center_y_max - center_y_min).abs() <= f32::EPSILON {
-            center_y_min
-        } else {
-            rng.gen_range(center_y_min..=center_y_max)
-        };
-
-        // Random transformation parameters
-        let rotation = if use_rotation {
-            rng.gen_range(rotation_range.0..=rotation_range.1)
-        } else {
-            0.0
-        };
-
-        let scale = if use_scaling {
-            rng.gen_range(scale_range.0..=scale_range.1)
-        } else {
-            1.0
-        };
-
-        // Apply rotation and scaling transformation to the patch
-        let (mut transformed_image, mut transformed_mask, offset_x, offset_y) =
-            if rotation != 0.0 || (scale - 1.0).abs() > BOUNDARY_EPSILON {
-                transform_patch(&obj.image, &obj.mask, rotation, scale)
+            let center_x = if (center_x_max - center_x_min).abs() <= f32::EPSILON {
+                center_x_min
             } else {
-                (
-                    obj.image.clone(),
-                    obj.mask.clone(),
-                    -half_width,
-                    -half_height,
-                )
+                rng.gen_range(center_x_min..=center_x_max)
             };
 
-        let patch_width = transformed_image.shape()[1] as f32;
-        let patch_height = transformed_image.shape()[0] as f32;
+            let center_y = if (center_y_max - center_y_min).abs() <= f32::EPSILON {
+                center_y_min
+            } else {
+                rng.gen_range(center_y_min..=center_y_max)
+            };
 
-        let raw_bbox = (
-            center_x + offset_x,
-            center_y + offset_y,
-            center_x + offset_x + patch_width,
-            center_y + offset_y + patch_height,
-        );
+            // Random transformation parameters
+            let rotation = if use_rotation {
+                rng.gen_range(rotation_range.0..=rotation_range.1)
+            } else {
+                0.0
+            };
 
-        let clipped_bbox = clip_bbox_to_image(raw_bbox, image_width, image_height);
+            let scale = if use_scaling {
+                rng.gen_range(scale_range.0..=scale_range.1)
+            } else {
+                1.0
+            };
 
-        // Calculate how much of the transformed patch lies inside the image
-        let trim_left = (clipped_bbox.0 - raw_bbox.0).max(0.0);
-        let trim_top = (clipped_bbox.1 - raw_bbox.1).max(0.0);
-        let trim_right = (raw_bbox.2 - clipped_bbox.2).max(0.0);
-        let trim_bottom = (raw_bbox.3 - clipped_bbox.3).max(0.0);
+            // Apply rotation and scaling transformation to the patch
+            let (mut transformed_image, mut transformed_mask, offset_x, offset_y, tight_bbox_opt) =
+                if rotation != 0.0 || (scale - 1.0).abs() > BOUNDARY_EPSILON {
+                    transform_patch(&obj.image, &obj.mask, rotation, scale)
+                } else {
+                    (
+                        obj.image.clone(),
+                        obj.mask.clone(),
+                        -half_width,
+                        -half_height,
+                        Some((0, 0, obj.image.shape()[1], obj.image.shape()[0])),
+                    )
+                };
 
-        let src_width = transformed_image.shape()[1];
-        let src_height = transformed_image.shape()[0];
+            let patch_width = transformed_image.shape()[1] as f32;
+            let patch_height = transformed_image.shape()[0] as f32;
 
-        let x_start = trim_left.round().clamp(0.0, src_width as f32) as usize;
-        let y_start = trim_top.round().clamp(0.0, src_height as f32) as usize;
-        let x_end = src_width.saturating_sub(trim_right.round() as usize);
-        let y_end = src_height.saturating_sub(trim_bottom.round() as usize);
+            let raw_bbox = (
+                center_x + offset_x,
+                center_y + offset_y,
+                center_x + offset_x + patch_width,
+                center_y + offset_y + patch_height,
+            );
 
-        if x_start >= x_end || y_start >= y_end {
-            continue; // Patch lies completely outside the image
-        }
+            let clipped_bbox = clip_bbox_to_image(raw_bbox, image_width, image_height);
 
-        // Crop the patch to the visible region
-        transformed_image = transformed_image
-            .slice(s![y_start..y_end, x_start..x_end, ..])
-            .to_owned();
-        transformed_mask = transformed_mask
-            .slice(s![y_start..y_end, x_start..x_end, ..])
-            .to_owned();
+            // Calculate how much of the transformed patch lies inside the image
+            let trim_left = (clipped_bbox.0 - raw_bbox.0).max(0.0);
+            let trim_top = (clipped_bbox.1 - raw_bbox.1).max(0.0);
+            let trim_right = (raw_bbox.2 - clipped_bbox.2).max(0.0);
+            let trim_bottom = (raw_bbox.3 - clipped_bbox.3).max(0.0);
 
-        // Calculate tight bbox from actual mask pixels
-        let tight_bbox = match calculate_tight_bbox_from_mask(&transformed_mask) {
-            Some(bbox) => bbox,
-            None => continue, // No mask pixels found, skip this object
-        };
+            let src_width = transformed_image.shape()[1];
+            let src_height = transformed_image.shape()[0];
 
-        let (tight_x_min, tight_y_min, tight_x_max, tight_y_max) = tight_bbox;
+            let x_start = trim_left.round().clamp(0.0, src_width as f32) as usize;
+            let y_start = trim_top.round().clamp(0.0, src_height as f32) as usize;
+            let x_end = src_width.saturating_sub(trim_right.round() as usize);
+            let y_end = src_height.saturating_sub(trim_bottom.round() as usize);
 
-        // Further crop to tight bounds
-        transformed_image = transformed_image
-            .slice(s![tight_y_min..tight_y_max, tight_x_min..tight_x_max, ..])
-            .to_owned();
-        transformed_mask = transformed_mask
-            .slice(s![tight_y_min..tight_y_max, tight_x_min..tight_x_max, ..])
-            .to_owned();
-
-        let tight_width = transformed_image.shape()[1] as f32;
-        let tight_height = transformed_image.shape()[0] as f32;
-
-        // Calculate final bbox accounting for both initial crop and tight bbox
-        let final_x_min =
-            (raw_bbox.0 + x_start as f32 + tight_x_min as f32).clamp(0.0, image_width_f);
-        let final_y_min =
-            (raw_bbox.1 + y_start as f32 + tight_y_min as f32).clamp(0.0, image_height_f);
-        let final_x_max = (final_x_min + tight_width).min(image_width_f);
-        let final_y_max = (final_y_min + tight_height).min(image_height_f);
-
-        if final_x_max - final_x_min <= 0.0 || final_y_max - final_y_min <= 0.0 {
-            continue;
-        }
-
-        let final_bbox = (final_x_min, final_y_min, final_x_max, final_y_max);
-
-        // Check for collisions with already-placed objects using the final bbox
-        let mut has_collision = false;
-        for placed_obj in &placed {
-            if check_iou_collision(final_bbox, placed_obj.bbox, collision_threshold) {
-                has_collision = true;
-                break;
+            if x_start >= x_end || y_start >= y_end {
+                return None; // Patch lies completely outside the image
             }
+
+            // Crop the patch to the visible region
+            transformed_image = transformed_image
+                .slice(s![y_start..y_end, x_start..x_end, ..])
+                .to_owned();
+            transformed_mask = transformed_mask
+                .slice(s![y_start..y_end, x_start..x_end, ..])
+                .to_owned();
+
+            // Use the pre-computed tight bbox (adjusted for cropping)
+            let tight_bbox = if let Some((tm_min_x, tm_min_y, tm_max_x, tm_max_y)) = tight_bbox_opt
+            {
+                // Adjust tight bbox coords relative to the new crop
+                let new_min_x = tm_min_x.saturating_sub(x_start);
+                let new_min_y = tm_min_y.saturating_sub(y_start);
+                let new_max_x = tm_max_x.min(x_end).saturating_sub(x_start);
+                let new_max_y = tm_max_y.min(y_end).saturating_sub(y_start);
+
+                if new_max_x <= new_min_x || new_max_y <= new_min_y {
+                    // Object was in the original patch but cropped out
+                    // Try to recalculate? Or just fail?
+                    // If tight bbox was correct, this means cropped region is empty.
+                    // But maybe we should double check with actual mask pixels if unsure?
+                    // For now, trust the bbox.
+                    return None;
+                }
+                (new_min_x, new_min_y, new_max_x, new_max_y)
+            } else {
+                // Should not happen if transform_patch returns None for empty patches
+                return None;
+            };
+
+            let (tight_x_min, tight_y_min, tight_x_max, tight_y_max) = tight_bbox;
+
+            // Further crop to tight bounds
+            transformed_image = transformed_image
+                .slice(s![tight_y_min..tight_y_max, tight_x_min..tight_x_max, ..])
+                .to_owned();
+            transformed_mask = transformed_mask
+                .slice(s![tight_y_min..tight_y_max, tight_x_min..tight_x_max, ..])
+                .to_owned();
+
+            let tight_width = transformed_image.shape()[1] as f32;
+            let tight_height = transformed_image.shape()[0] as f32;
+
+            // Calculate final bbox accounting for both initial crop and tight bbox
+            let final_x_min =
+                (raw_bbox.0 + x_start as f32 + tight_x_min as f32).clamp(0.0, image_width_f);
+            let final_y_min =
+                (raw_bbox.1 + y_start as f32 + tight_y_min as f32).clamp(0.0, image_height_f);
+            let final_x_max = (final_x_min + tight_width).min(image_width_f);
+            let final_y_max = (final_y_min + tight_height).min(image_height_f);
+
+            if final_x_max - final_x_min <= 0.0 || final_y_max - final_y_min <= 0.0 {
+                return None;
+            }
+
+            Some(PlacedObject {
+                bbox: (final_x_min, final_y_min, final_x_max, final_y_max),
+                image: transformed_image,
+                mask: transformed_mask,
+                class_id: obj.class_id,
+                rotation,
+            })
+        })
+        .collect();
+
+    // Phase 2: Sequential collision detection and final selection
+    let mut placed: Vec<PlacedObject> = Vec::with_capacity(candidates.len());
+    let check_collisions = collision_threshold > 0.0;
+
+    for cand_opt in candidates {
+        if let Some(placed_obj) = cand_opt {
+            if check_collisions {
+                let mut has_collision = false;
+                for existing in &placed {
+                    if check_iou_collision(placed_obj.bbox, existing.bbox, collision_threshold) {
+                        has_collision = true;
+                        break;
+                    }
+                }
+                if has_collision {
+                    continue;
+                }
+            }
+            placed.push(placed_obj);
         }
-
-        if has_collision {
-            continue; // Skip this object due to collision
-        }
-
-        let placed_obj = PlacedObject {
-            bbox: final_bbox,
-            image: transformed_image,
-            mask: transformed_mask,
-            class_id: obj.class_id,
-            rotation,
-        };
-
-        placed.push(placed_obj);
     }
 
     placed
 }
 
 /// Calculate tight bounding box from actual mask content
+#[allow(dead_code)]
 fn calculate_tight_bbox_from_mask(mask: &Array3<u8>) -> Option<(usize, usize, usize, usize)> {
     let height = mask.shape()[0];
     let width = mask.shape()[1];

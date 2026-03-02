@@ -4,10 +4,11 @@ use numpy::{
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 mod affine;
 mod blending;
+mod coco_loader;
 mod collision;
 mod objects;
 mod placement;
@@ -28,8 +29,6 @@ pub struct AugmentationConfig {
     pub image_width: u32,
     #[pyo3(get, set)]
     pub image_height: u32,
-    #[pyo3(get, set)]
-    pub max_paste_objects: u32,
     #[pyo3(get)]
     pub object_counts: HashMap<u32, f32>, // class_id -> count (>=1.0) or probability (0.0-1.0)
     #[pyo3(get, set)]
@@ -44,16 +43,20 @@ pub struct AugmentationConfig {
     pub use_random_background: bool,
     #[pyo3(get, set)]
     pub blend_mode: String,
+    /// IoU threshold for collision detection between placed objects.
+    /// Set to 0.0 to disable collision detection (objects can overlap).
+    /// When objects overlap, later objects overwrite earlier ones in the mask.
+    #[pyo3(get, set)]
+    pub collision_threshold: f32,
 }
 
 #[pymethods]
 impl AugmentationConfig {
     #[new]
-    #[pyo3(signature = (image_width, image_height, max_paste_objects, use_rotation, use_scaling, rotation_range, scale_range, use_random_background, blend_mode, object_counts=None))]
+    #[pyo3(signature = (image_width, image_height, use_rotation, use_scaling, rotation_range, scale_range, use_random_background, blend_mode, object_counts=None, collision_threshold=None))]
     pub fn new(
         image_width: u32,
         image_height: u32,
-        max_paste_objects: u32,
         use_rotation: bool,
         use_scaling: bool,
         rotation_range: (f32, f32),
@@ -61,11 +64,11 @@ impl AugmentationConfig {
         use_random_background: bool,
         blend_mode: String,
         object_counts: Option<HashMap<u32, f32>>,
+        collision_threshold: Option<f32>,
     ) -> Self {
         AugmentationConfig {
             image_width,
             image_height,
-            max_paste_objects,
             object_counts: object_counts.unwrap_or_default(),
             use_rotation,
             use_scaling,
@@ -73,6 +76,7 @@ impl AugmentationConfig {
             scale_range,
             use_random_background,
             blend_mode,
+            collision_threshold: collision_threshold.unwrap_or(0.0),
         }
     }
 }
@@ -107,21 +111,36 @@ impl ObjectPaste {
     }
 }
 
+/// Parameters for lazy COCO loading
+#[derive(Clone)]
+struct CocoLoadParams {
+    annotation_file: String,
+    images_root: Option<String>,
+    class_filter: Option<Vec<String>>,
+    max_objects_per_class: Option<usize>,
+}
+
 /// Main copy-paste augmentation transform
 #[pyclass]
 pub struct CopyPasteTransform {
     config: AugmentationConfig,
     last_placed: Arc<Mutex<Vec<placement::PlacedObject>>>,
+    warm_cache_per_class: usize,
+    selection_state: Arc<Mutex<HashMap<u32, objects::ClassRotationState>>>,
+    /// Parameters for lazy COCO loading (if annotation_file was provided)
+    coco_params: Option<CocoLoadParams>,
+    /// Lazily initialized object bank from COCO annotations
+    /// Uses OnceLock for thread-safe one-time initialization
+    object_bank: OnceLock<Arc<HashMap<u32, Vec<objects::ExtractedObject>>>>,
 }
 
 #[pymethods]
 impl CopyPasteTransform {
     #[new]
-    #[pyo3(signature = (image_width, image_height, max_paste_objects, use_rotation, use_scaling, use_random_background, blend_mode, object_counts=None, rotation_range=None, scale_range=None))]
+    #[pyo3(signature = (image_width, image_height, use_rotation, use_scaling, use_random_background, blend_mode, object_counts=None, rotation_range=None, scale_range=None, annotation_file=None, images_root=None, class_filter=None, max_objects_per_class=None, warm_cache_per_class=None, collision_threshold=None))]
     pub fn new(
         image_width: u32,
         image_height: u32,
-        max_paste_objects: u32,
         use_rotation: bool,
         use_scaling: bool,
         use_random_background: bool,
@@ -129,12 +148,26 @@ impl CopyPasteTransform {
         object_counts: Option<HashMap<u32, f32>>,
         rotation_range: Option<(f32, f32)>,
         scale_range: Option<(f32, f32)>,
-    ) -> Self {
-        CopyPasteTransform {
+        annotation_file: Option<String>,
+        images_root: Option<String>,
+        class_filter: Option<Vec<String>>,
+        max_objects_per_class: Option<usize>,
+        warm_cache_per_class: Option<usize>,
+        collision_threshold: Option<f32>,
+    ) -> PyResult<Self> {
+        // Store COCO parameters for lazy loading instead of loading immediately
+        // This avoids holding the GIL during heavy I/O operations which can cause deadlocks
+        let coco_params = annotation_file.map(|ann_file| CocoLoadParams {
+            annotation_file: ann_file,
+            images_root,
+            class_filter,
+            max_objects_per_class,
+        });
+
+        Ok(CopyPasteTransform {
             config: AugmentationConfig {
                 image_width,
                 image_height,
-                max_paste_objects,
                 object_counts: object_counts.unwrap_or_default(),
                 use_rotation,
                 use_scaling,
@@ -142,9 +175,14 @@ impl CopyPasteTransform {
                 scale_range: scale_range.unwrap_or((0.8, 1.2)),
                 use_random_background,
                 blend_mode,
+                collision_threshold: collision_threshold.unwrap_or(0.0),
             },
             last_placed: Arc::new(Mutex::new(Vec::new())),
-        }
+            warm_cache_per_class: warm_cache_per_class.unwrap_or(0),
+            selection_state: Arc::new(Mutex::new(HashMap::new())),
+            coco_params,
+            object_bank: OnceLock::new(),
+        })
     }
 
     /// Apply copy-paste augmentation to image and masks
@@ -215,42 +253,98 @@ impl CopyPasteTransform {
         let width = image_shape[1] as u32;
         let config = self.config.clone();
 
-        let placed_objects = py.allow_threads(|| {
-            // 1. Find candidates (lightweight scanning, no pixel allocation)
-            let candidates = objects::find_object_candidates(mask_array.view());
+        // Clone coco_params for use in the closure
+        let coco_params = self.coco_params.clone();
+        let warm_cache_per_class = self.warm_cache_per_class;
+        let selection_state = &self.selection_state;
+        // Get reference to OnceLock for lazy initialization
+        let object_bank_lock = &self.object_bank;
 
-            // 2. Select specific objects to paste based on counts/probabilities
-            let selected_candidates = objects::select_candidates_by_class(
-                &candidates,
-                &config.object_counts,
-                config.max_paste_objects,
-            );
+        // Perform all heavy work (including lazy COCO loading) with GIL released
+        let placed_objects_result: Result<Vec<placement::PlacedObject>, String> =
+            py.allow_threads(|| {
+                // Lazy load COCO objects on first apply() call
+                // This runs with GIL released, avoiding deadlocks with rayon/indicatif
+                let object_bank: Option<&Arc<HashMap<u32, Vec<objects::ExtractedObject>>>> =
+                    if let Some(ref params) = coco_params {
+                        // Use get_or_init for thread-safe lazy initialization
+                        let bank = object_bank_lock.get_or_init(|| {
+                            match coco_loader::CocoObjectBank::from_file(
+                                &params.annotation_file,
+                                params.images_root.as_ref(),
+                                params.class_filter.as_ref().map(|v| v.as_slice()),
+                                params.max_objects_per_class,
+                            ) {
+                                Ok(bank) => Arc::new(bank.into_objects()),
+                                Err(e) => {
+                                    // Log error but return empty bank to avoid panicking
+                                    eprintln!("Warning: Failed to load COCO annotations: {}", e);
+                                    Arc::new(HashMap::new())
+                                }
+                            }
+                        });
+                        Some(bank)
+                    } else {
+                        object_bank_lock.get()
+                    };
 
-            // 3. Extract pixels ONLY for the selected objects (heavy allocation)
-            // This significantly reduces memory usage compared to extracting everything first
-            let selected_objects = objects::extract_candidate_patches(
-                output_image.view(),
-                mask_array.view(),
-                &selected_candidates,
-            );
+                // Choose object source: COCO bank or extract from mask
+                let selected_objects = if let Some(bank) = object_bank {
+                    // Use pre-loaded objects from COCO annotations
+                    let mut state = selection_state.lock().unwrap();
+                    objects::select_objects_from_bank_rotating(
+                        bank,
+                        &config.object_counts,
+                        &mut state,
+                        warm_cache_per_class,
+                    )
+                } else {
+                    // Extract objects from mask (original behavior)
+                    // 1. Find candidates (lightweight scanning, no pixel allocation)
+                    let candidates = objects::find_object_candidates(mask_array.view());
 
-            let placed_objects = placement::place_objects(
-                &selected_objects,
-                width,
-                height,
-                config.use_rotation,
-                config.use_scaling,
-                config.rotation_range,
-                config.scale_range,
-                0.01,
-            );
+                    // 2. Select specific objects to paste based on counts/probabilities
+                    let selected_candidates =
+                        objects::select_candidates_by_class(&candidates, &config.object_counts);
 
-            let blend_mode = blending::BlendMode::from_string(&config.blend_mode);
-            placement::compose_objects(&mut output_image, &placed_objects, blend_mode);
-            placement::update_output_mask(&mut output_mask, &placed_objects);
+                    // 3. Extract pixels ONLY for the selected objects (heavy allocation)
+                    // This significantly reduces memory usage compared to extracting everything first
+                    objects::extract_candidate_patches(
+                        output_image.view(),
+                        mask_array.view(),
+                        &selected_candidates,
+                    )
+                };
 
-            placed_objects
-        });
+                // collision_threshold controls overlap detection:
+                // - 0.0 = disabled (objects can freely overlap, later overwrites earlier in mask)
+                // - 0.01-1.0 = enabled (rejects placements with IoU > threshold)
+                let placed_objects = placement::place_objects(
+                    &selected_objects,
+                    width,
+                    height,
+                    config.use_rotation,
+                    config.use_scaling,
+                    config.rotation_range,
+                    config.scale_range,
+                    config.collision_threshold,
+                );
+
+                let blend_mode = blending::BlendMode::from_string(&config.blend_mode);
+                placement::compose_objects(&mut output_image, &placed_objects, blend_mode);
+                placement::update_output_mask(&mut output_mask, &placed_objects);
+
+                Ok(placed_objects)
+            });
+
+        // Handle potential errors from the closure
+        let placed_objects = placed_objects_result.map_err(|e| PyValueError::new_err(e))?;
+
+        // Log the number of pasted objects with crab emoji
+        if let Ok(logging) = py.import_bound("logging") {
+            let log_msg = format!("🦀 Pasted {} objects", placed_objects.len());
+            let _ = logging.call_method1("info", (log_msg,));
+        }
 
         // Thread-safe storage of placed objects for apply_to_bboxes
         let mut last_placed_guard = self.last_placed.lock().unwrap();
@@ -264,6 +358,8 @@ impl CopyPasteTransform {
 
     /// Apply augmentation with bounding boxes (Albumentations format)
     /// This method now MERGES original bboxes with newly placed object bboxes
+    /// Input: 5-column format [x_min, y_min, x_max, y_max, class_id]
+    /// Output: 6-column format [x_min, y_min, x_max, y_max, class_id, rotation_angle]
     #[allow(clippy::useless_conversion)]
     pub fn apply_to_bboxes(
         &self,
@@ -272,18 +368,49 @@ impl CopyPasteTransform {
     ) -> PyResult<Py<PyArray1<f32>>> {
         let placed_objects_guard = self.last_placed.lock().unwrap();
 
-        // Start with original bboxes
-        let mut result: Vec<f32> = bboxes.as_array().to_vec();
+        // Convert input bboxes from 5-column to 6-column format
+        // Input: [x_min, y_min, x_max, y_max, class_id] (5 columns)
+        // Output: [x_min, y_min, x_max, y_max, class_id, rotation_angle] (6 columns)
+        let input_array = bboxes.as_array();
+        let mut result: Vec<f32> = Vec::new();
 
-        // Add new bboxes from placed objects
+        // Check if input is in 5-column format (standard Albumentations format)
+        if input_array.len() % 5 == 0 && input_array.len() > 0 {
+            // Convert each 5-element bbox to 6-element format by adding rotation_angle=0.0
+            for chunk in input_array.as_slice().unwrap().chunks(5) {
+                result.extend_from_slice(chunk);
+                result.push(0.0); // rotation_angle for existing bboxes
+            }
+        } else if input_array.len() % 6 == 0 {
+            // Already in 6-column format or empty, use as-is
+            result = input_array.to_vec();
+        } else if input_array.len() == 0 {
+            // Empty input, no conversion needed
+            result = Vec::new();
+        } else {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "Input bboxes must have size divisible by 5 (Albumentations format) or 6, got {}",
+                input_array.len()
+            )));
+        }
+
+        // Add new bboxes from placed objects (already in 6-column format)
+        // IMPORTANT: normalize to [0,1] range to match input format
         if !placed_objects_guard.is_empty() {
             let metadata = placement::generate_output_bboxes_with_rotation(&placed_objects_guard);
-            let new_bboxes: Vec<f32> = metadata
-                .iter()
-                .flat_map(|row| row.iter())
-                .copied()
-                .collect();
-            result.extend(new_bboxes);
+            let width = self.config.image_width as f32;
+            let height = self.config.image_height as f32;
+
+            for row in metadata.iter() {
+                // row = [x_min, y_min, x_max, y_max, class_id, rotation]
+                // Normalize x coords by width, y coords by height
+                result.push(row[0] / width); // x_min normalized
+                result.push(row[1] / height); // y_min normalized
+                result.push(row[2] / width); // x_max normalized
+                result.push(row[3] / height); // y_max normalized
+                result.push(row[4]); // class_id (unchanged)
+                result.push(row[5]); // rotation (unchanged)
+            }
         }
 
         Ok(PyArray1::from_vec_bound(py, result).unbind())
@@ -311,13 +438,13 @@ mod tests {
         let config = AugmentationConfig::new(
             512,
             512,
-            5,
             true,
             true,
             (-30.0, 30.0),
             (0.8, 1.2),
             true,
             "normal".to_string(),
+            None,
             None,
         );
         assert_eq!(config.image_width, 512);
