@@ -15,18 +15,25 @@ pub const BOUNDARY_EPSILON: f32 = 1e-6;
 /// * `scale` - Scale factor
 ///
 /// # Returns
-/// Tuple of (transformed_image, transformed_mask, offset_x, offset_y)
+/// Tuple of (transformed_image, transformed_mask, offset_x, offset_y, tight_bbox_opt)
 /// where offset_x/offset_y are the displacement from the patch center
+/// and tight_bbox_opt is the bounding box of non-zero mask pixels (min_x, min_y, max_x, max_y)
 pub fn transform_patch(
     patch: &Array3<u8>,
     mask: &Array3<u8>,
     rotation: f32,
     scale: f32,
-) -> (Array3<u8>, Array3<u8>, f32, f32) {
+) -> (
+    Array3<u8>,
+    Array3<u8>,
+    f32,
+    f32,
+    Option<(usize, usize, usize, usize)>,
+) {
     let (height, width, channels) = (patch.shape()[0], patch.shape()[1], patch.shape()[2]);
 
     if height == 0 || width == 0 {
-        return (patch.clone(), mask.clone(), 0.0, 0.0);
+        return (patch.clone(), mask.clone(), 0.0, 0.0, None);
     }
 
     // Center of the patch
@@ -75,11 +82,15 @@ pub fn transform_patch(
 
     // We process rows in parallel using Rayon
     // Create vectors of rows to allow parallel iteration and construction
-    let rows: Vec<(Vec<u8>, Vec<u8>)> = (0..new_height)
+    // Also compute row-level tight bbox info
+    let rows: Vec<(Vec<u8>, Vec<u8>, Option<(usize, usize)>)> = (0..new_height)
         .into_par_iter()
         .map(|y| {
             let mut row_img = Vec::with_capacity(new_width * channels);
             let mut row_mask = Vec::with_capacity(new_width * channels);
+            let mut row_min_x = usize::MAX;
+            let mut row_max_x = 0;
+            let mut row_has_pixels = false;
 
             for x in 0..new_width {
                 let out_x = (x as f32) + min_x;
@@ -105,6 +116,8 @@ pub fn transform_patch(
                     let fx = src_x - x0 as f32;
                     let fy = src_y - y0 as f32;
 
+                    let mut pixel_has_mask = false;
+
                     for c in 0..channels {
                         let v00 = patch[[y0, x0, c]] as f32;
                         let v10 = patch[[y0, x1, c]] as f32;
@@ -127,7 +140,18 @@ pub fn transform_patch(
                         let m1 = m01 * (1.0 - fx) + m11 * fx;
                         let m = m0 * (1.0 - fy) + m1 * fy;
 
-                        row_mask.push((m.round() as u8).max(if m > 127.5 { 255 } else { 0 }));
+                        let mask_val = (m.round() as u8).max(if m > 127.5 { 255 } else { 0 });
+                        row_mask.push(mask_val);
+
+                        if c == 0 && mask_val > 0 {
+                            pixel_has_mask = true;
+                        }
+                    }
+
+                    if pixel_has_mask {
+                        row_min_x = row_min_x.min(x);
+                        row_max_x = row_max_x.max(x);
+                        row_has_pixels = true;
                     }
                 } else {
                     // Outside bounds - transparent/black
@@ -137,16 +161,34 @@ pub fn transform_patch(
                     }
                 }
             }
-            (row_img, row_mask)
+            let bbox = if row_has_pixels {
+                Some((row_min_x, row_max_x))
+            } else {
+                None
+            };
+            (row_img, row_mask, bbox)
         })
         .collect();
 
-    // Reassemble the rows into Array3
+    // Reassemble the rows into Array3 and compute global bbox
     let mut output_image = Array3::zeros((new_height, new_width, channels));
     let mut output_mask = Array3::zeros((new_height, new_width, channels));
+    let mut tight_min_x = usize::MAX;
+    let mut tight_min_y = usize::MAX;
+    let mut tight_max_x = 0;
+    let mut tight_max_y = 0;
+    let mut found_any = false;
 
     // This part is sequential but fast (memory copy)
-    for (y, (row_img, row_mask)) in rows.into_iter().enumerate() {
+    for (y, (row_img, row_mask, row_bbox)) in rows.into_iter().enumerate() {
+        if let Some((min_x, max_x)) = row_bbox {
+            tight_min_x = tight_min_x.min(min_x);
+            tight_max_x = tight_max_x.max(max_x);
+            tight_min_y = tight_min_y.min(y);
+            tight_max_y = tight_max_y.max(y);
+            found_any = true;
+        }
+
         // We can't easily slice-assign Vec to ArrayViewMut, so we copy element-wise or use from_vec if careful
         // Manual copy is safe and relatively fast for these sizes
         let mut idx = 0;
@@ -159,7 +201,13 @@ pub fn transform_patch(
         }
     }
 
-    (output_image, output_mask, min_x, min_y)
+    let tight_bbox = if found_any {
+        Some((tight_min_x, tight_min_y, tight_max_x + 1, tight_max_y + 1))
+    } else {
+        None
+    };
+
+    (output_image, output_mask, min_x, min_y, tight_bbox)
 }
 
 /// Represents an affine transformation matrix and its parameters (Legacy/Future use)
